@@ -1,0 +1,115 @@
+-- Tests of treebind. Usage: langc run tests/run.lang main [REPO_ROOT]   (the default root is the current directory)
+-- Prints one FAIL line for each failed case, then PASS and the number of passed cases. The exit code is 0 when no case fails.
+-- The disk case for a missing marker also prints the refusal line of treebind on stderr.
+
+import "../treebind.lang" (onInt, Fault, Checked, regexOf, defName, fragmentOf, spliceText, jobOf, Job, readText, runArgs)
+
+def Test : Type 0 := Prod Text (Script Bool)
+
+def say : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+-- Verdicts.
+def isText : Text -> Checked Text -> Bool := fun (expected : Text) (r : Checked Text) => resultCase Fault Text Bool (fun (_ : Fault) => false) (textEq expected) r
+
+def isRefusal : (A : Type 0) -> Nat -> Text -> Checked A -> Bool := fun (A : Type 0) (code : Nat) (needle : Text) (r : Checked A) => resultCase Fault A Bool (fun (f : Fault) => boolAnd (intEq (natToInt (exitCodeNat (first f))) (natToInt code)) (patContains (literal needle) (second f))) (fun (_ : A) => false) r
+
+def pureCase : Text -> Bool -> Test := fun (name : Text) (ok : Bool) => pair name (scriptPure Bool ok)
+
+-- Cases on a fixture file.
+def onFixture : Text -> Text -> (Text -> Bool) -> Text -> Test := fun (root name : Text) (judge : Text -> Bool) (file : Text) => pair name (scriptBind (Checked Text) Bool (readText "{root}/tests/fixtures/{file}") (fun (r : Checked Text) => scriptPure Bool (resultCase Fault Text Bool (fun (_ : Fault) => false) judge r)))
+
+def batchRegex : Text := "^max_batch_"
+
+def gives : Text -> Text -> Bool := fun (expected source : Text) => isText expected (fragmentOf batchRegex source)
+
+def refuses : Text -> Text -> Bool := fun (needle source : Text) => isRefusal Text 1 needle (fragmentOf batchRegex source)
+
+def gasAndSize : Text := "def maxBatchGas : Nat := 30000000\ndef maxBatchSize : Nat := 1000000\ndef sourceLimits : List Nat := cons 30000000 (cons 1000000 nil)\ndef treebindCount : Nat := 2\n"
+
+def sizeOnly : Text := "def maxBatchSize : Nat := 1000000\ndef sourceLimits : List Nat := cons 1000000 nil\ndef treebindCount : Nat := 1\n"
+
+def three : Text := "def maxBatchGas : Nat := 30000000\ndef maxBatchSize : Nat := 1000000\ndef maxBatchTxs : Nat := 4096\ndef sourceLimits : List Nat := cons 30000000 (cons 1000000 (cons 4096 nil))\ndef treebindCount : Nat := 3\n"
+
+def radixes : Text := "def maxBatchHex : Nat := 65535\ndef maxBatchOctal : Nat := 8\ndef maxBatchBinary : Nat := 5\ndef sourceLimits : List Nat := cons 65535 (cons 8 (cons 5 nil))\ndef treebindCount : Nat := 3\n"
+
+def constFragment : Text -> Bool := fun (source : Text) => isText gasAndSize (fragmentOf "^MAX_BATCH_" source)
+
+def fragmentTests : Text -> List Test := fun (root : Text) => cons (onFixture root "body on its own line" (gives gasAndSize) "two_functions.rs") (cons (onFixture root "body on one line" (gives gasAndSize) "one_line.rs") (cons (onFixture root "literal with a type suffix" (gives sizeOnly) "suffixed.rs") (cons (onFixture root "pub const form" constFragment "const_form.rs") (cons (onFixture root "comments, strings and private items are not read" (gives sizeOnly) "decoys.rs") (cons (onFixture root "a new sibling makes the list longer" (gives three) "new_sibling.rs") (cons (onFixture root "hexadecimal, octal and binary literals" (gives radixes) "radix.rs") nil))))))
+
+def refusalTests : Text -> List Test := fun (root : Text) => cons (onFixture root "a body that is not a literal is refused by name" (refuses "item max_batch_size: the body is not a single integer literal") "non_literal.rs") (cons (onFixture root "a regex with no match is refused" (fun (s : Text) => isRefusal Text 1 "regex ^min_batch_: no pub fn" (fragmentOf "^min_batch_" s)) "two_functions.rs") (cons (onFixture root "two items with one def name are refused" (refuses "def name maxBatchSize") "duplicate.rs") nil))
+
+-- Cases on inline text.
+def oneFn : Text -> Text := fun (rest : Text) => "pub fn max_batch_size{rest}\n"
+
+def notLiteral : Text -> Test := fun (rest : Text) => pureCase "refused: {rest}" (refuses "item max_batch_size:" (oneFn rest))
+
+def inlineTests : List Test := cons (notLiteral "() -> u64 \{ 1 + 2 }") (cons (notLiteral "() -> i64 \{ -5 }") (cons (notLiteral "() -> f64 \{ 1.5 }") (cons (notLiteral "() -> f64 \{ 5f64 }") (cons (notLiteral "() -> u64 \{ return 5; }") (cons (notLiteral "() -> Cap<\{ 3 }> \{ cap() }") (cons (notLiteral "();\npub fn other() -> u64 \{ 7 }") (cons (pureCase "array types in the signature" (gives sizeOnly (oneFn "(_: [u8; 4], _: [[u8; 2]; 2]) -> u64 \{ 1_000_000 }"))) nil)))))))
+
+def matches : Text -> Text -> Bool := fun (regex name : Text) => resultCase Fault (Pattern Unit) Bool (fun (_ : Fault) => false) (fun (p : Pattern Unit) => patContains p name) (regexOf regex)
+
+def accepts : Text -> Text -> Text -> Test := fun (regex yes no : Text) => pureCase "regex {regex}" (boolAnd (matches regex yes) (boolNot (matches regex no)))
+
+def badRegex : Text -> Test := fun (regex : Text) => pureCase "regex refused: {regex}" (isRefusal (Pattern Unit) 1 "regex {regex}: " (regexOf regex))
+
+def regexTests : List Test := cons (accepts "^max_(batch|block)_" "max_block_gas" "max_tx_gas") (cons (accepts "_size$" "max_batch_size" "max_size_batch") (cons (accepts "^max|gas$" "min_gas" "min_gas_x") (cons (accepts "^ma?x_[a-c]+_.*s$" "mx_abc_gas" "max_xyz_gas") (cons (accepts "^[^m]\\w\\d$" "ab1" "mb1") (cons (accepts "^((a|b)c)+$" "acbc" "acb") (cons (badRegex "(a") (cons (badRegex "a)") (cons (badRegex "*a") (cons (badRegex "a\{2}") (cons (badRegex "[z-a]") (cons (badRegex "\\q") nil)))))))))))
+
+def nameTests : List Test := cons (pureCase "snake case name" (textEq (defName "max_batch_gas") "maxBatchGas")) (cons (pureCase "upper case name" (textEq (defName "MAX_TXS_PER_BATCH") "maxTxsPerBatch")) (cons (pureCase "one word name" (textEq (defName "limit") "limit")) nil))
+
+def argsOf : List Text -> List Bytes := fun (args : List Text) => map textToBytes args
+
+def usageCase : Text -> List Text -> Test := fun (name : Text) (args : List Text) => pureCase name (isRefusal Job 2 "usage: " (jobOf (argsOf args)))
+
+def usageTests : List Test := cons (usageCase "usage: two arguments" (cons "a.rs" (cons "^a" nil))) (cons (usageCase "usage: --splice without a model" (cons "a.rs" (cons "^a" (cons "--splice" nil)))) (cons (usageCase "usage: unknown flag" (cons "a.rs" (cons "^a" (cons "--slice" (cons "m.lang" nil))))) nil))
+
+-- Splice.
+def spliceTwice : Text -> Bool := fun (model : Text) => resultCase Fault Text Bool (fun (_ : Fault) => false) (fun (once : Text) => boolAnd (boolNot (textEq once model)) (isText once (spliceText gasAndSize once))) (spliceText gasAndSize model)
+
+def replacesStale : Text -> Bool := fun (current : Text) => resultCase Fault Text Bool (fun (_ : Fault) => false) (fun (stale : Text) => boolAnd (boolNot (textEq stale current)) (isText current (spliceText gasAndSize stale))) (spliceText sizeOnly current)
+
+def spliceRefuses : Text -> Text -> Bool := fun (needle model : Text) => isRefusal Text 1 needle (spliceText gasAndSize model)
+
+def spliceTests : Text -> List Test := fun (root : Text) => cons (onFixture root "splice two times gives the same text" spliceTwice "model.lang") (cons (onFixture root "splice of a current model changes nothing" (fun (m : Text) => isText m (spliceText gasAndSize m)) "model_spliced.lang") (cons (onFixture root "splice removes a stale fragment" replacesStale "model_spliced.lang") (cons (onFixture root "a missing marker is refused" (spliceRefuses "found 0: def treebindEnd") "model_missing_end.lang") (cons (onFixture root "a doubled marker is refused" (spliceRefuses "found 2: def treebindBegin") "model_doubled.lang") (cons (onFixture root "markers in the wrong order are refused" (spliceRefuses "marker order") "model_reversed.lang") nil)))))
+
+-- Cases on disk, through the command line entry, in a new temporary directory.
+def exits : Nat -> List Text -> Script Bool := fun (code : Nat) (args : List Text) => scriptBind ExitCode Bool (runArgs (argsOf args)) (fun (e : ExitCode) => scriptPure Bool (intEq (natToInt (exitCodeNat e)) (natToInt code)))
+
+def both : Script Bool -> Script Bool -> Script Bool := fun (a b : Script Bool) => scriptBind Bool Bool a (fun (ok : Bool) => boolIf ok b (scriptPure Bool false))
+
+def sameFiles : Text -> Text -> Script Bool := fun (a b : Text) => scriptBind (Checked Text) Bool (readText a) (fun (left : Checked Text) => scriptBind (Checked Text) Bool (readText b) (fun (right : Checked Text) => scriptPure Bool (resultCase Fault Text Bool (fun (_ : Fault) => false) (fun (t : Text) => isText t right) left)))
+
+def withPath : Text -> (FsPath -> Script Bool) -> Script Bool := fun (path : Text) (use : FsPath -> Script Bool) => option (scriptPure Bool false) use (fsPath (textToBytes path))
+
+def isDone : Result FsErr Unit -> Script Bool := fun (r : Result FsErr Unit) => scriptPure Bool (resultCase FsErr Unit Bool (fun (_ : FsErr) => false) (fun (_ : Unit) => true) r)
+
+def copyFile : Text -> Text -> Script Bool := fun (from to : Text) => withPath from (fun (a : FsPath) => withPath to (fun (b : FsPath) => scriptBind (Result FsErr Unit) Bool (fsCopy a b) isDone))
+
+def removeFile : Text -> Script Bool := fun (path : Text) => withPath path (fun (p : FsPath) => scriptBind (Result FsErr Unit) Bool (fsRemove p) isDone)
+
+def jobArgs : Text -> List Text -> List Text := fun (root : Text) (rest : List Text) => cons "{root}/tests/fixtures/two_functions.rs" (cons batchRegex rest)
+
+def spliceArgs : Text -> Text -> List Text := fun (root model : Text) => jobArgs root (cons "--splice" (cons model nil))
+
+def emitOnDisk : Text -> Text -> Script Bool := fun (root dir : Text) => both (exits 0 (jobArgs root (cons "{dir}/fragment.lang" nil))) (both (sameFiles "{dir}/fragment.lang" "{root}/tests/fixtures/fragment.lang") (removeFile "{dir}/fragment.lang"))
+
+def spliceOnDisk : Text -> Text -> Script Bool := fun (root dir : Text) => both (copyFile "{root}/tests/fixtures/model.lang" "{dir}/model.lang") (both (exits 0 (spliceArgs root "{dir}/model.lang")) (both (sameFiles "{dir}/model.lang" "{root}/tests/fixtures/model_spliced.lang") (both (exits 0 (spliceArgs root "{dir}/model.lang")) (both (sameFiles "{dir}/model.lang" "{root}/tests/fixtures/model_spliced.lang") (removeFile "{dir}/model.lang")))))
+
+def refusedOnDisk : Text -> Text -> Script Bool := fun (root dir : Text) => both (copyFile "{root}/tests/fixtures/model_missing_end.lang" "{dir}/bad.lang") (both (exits 1 (spliceArgs root "{dir}/bad.lang")) (both (sameFiles "{dir}/bad.lang" "{root}/tests/fixtures/model_missing_end.lang") (removeFile "{dir}/bad.lang")))
+
+def diskTests : Text -> Text -> List Test := fun (root dir : Text) => cons (pair "disk: emit writes the fragment" (emitOnDisk root dir)) (cons (pair "disk: splice two times gives the same file" (spliceOnDisk root dir)) (cons (pair "disk: a refused splice exits 1 and keeps the file" (refusedOnDisk root dir)) (cons (pair "disk: the temporary directory is removed" (removeFile dir)) nil)))
+
+-- Run.
+def allTests : Text -> Text -> List Test := fun (root dir : Text) => fold (fun (group rest : List Test) => listAppend group rest) (diskTests root dir) (cons (fragmentTests root) (cons (refusalTests root) (cons inlineTests (cons regexTests (cons nameTests (cons usageTests (cons (spliceTests root) nil)))))))
+
+def Score : Type 0 := Prod Int Int
+
+def finish : Score -> Script ExitCode := fun (t : Score) => scriptBind Unit ExitCode (say "PASS {intToText (first t)}") (fun (_ : Unit) => scriptPure ExitCode (boolIf (intEq (second t) 0) (exitCodeOf 0) (exitCodeOf 1)))
+
+def step : Test -> (Score -> Script ExitCode) -> Score -> Script ExitCode := fun (test : Test) (next : Score -> Script ExitCode) (t : Score) => scriptBind Bool ExitCode (second test) (fun (ok : Bool) => boolIf ok (next (pair (intAdd (first t) 1) (second t))) (scriptBind Unit ExitCode (say "FAIL {first test}") (fun (_ : Unit) => next (pair (first t) (intAdd (second t) 1)))))
+
+def runTests : List Test -> Script ExitCode := fun (tests : List Test) => fold step finish tests (pair 0 0)
+
+def noTempdir : Script ExitCode := scriptBind Unit ExitCode (say "FAIL no temporary directory") (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 1))
+
+def start : Text -> Script ExitCode := fun (root : Text) => scriptBind (Result FsErr FsPath) ExitCode fsTempdir (fun (r : Result FsErr FsPath) => resultCase FsErr FsPath (Script ExitCode) (fun (_ : FsErr) => noTempdir) (fun (dir : FsPath) => option noTempdir (fun (d : Text) => runTests (allTests root d)) (bytesToText (fsPathBytes dir))) r)
+
+def main : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => start (option "." (fun (root : Text) => root) (bind (listGet args 0) (fun (b : Bytes) => bytesToText b))))) onInt

@@ -1,0 +1,241 @@
+-- treebind: copy the integer constants of a Rust source file into a repair-lang model.
+-- Emit:   langc run treebind.lang main SRC REGEX OUT              write the fragment to OUT
+-- Splice: langc run treebind.lang main SRC REGEX --splice MODEL   replace the lines between the two marker defs of MODEL
+-- Exit codes: 0 written; 1 refused, with one line on stderr and no file changed; 2 bad command line.
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+-- Faults. A fault is the exit code of the process and the line for stderr.
+def Fault : Type 0 := Prod ExitCode Text
+
+def Checked : Type 0 -> Type 0 := fun (A : Type 0) => Result Fault A
+
+def refuse : (A : Type 0) -> Text -> Checked A := fun (A : Type 0) (why : Text) => resErr Fault A (pair (exitCodeOf 1) why)
+
+def usage : (A : Type 0) -> Checked A := fun (A : Type 0) => resErr Fault A (pair (exitCodeOf 2) "usage: treebind main SRC REGEX OUT | treebind main SRC REGEX --splice MODEL")
+
+def accept : (A : Type 0) -> A -> Checked A := fun (A : Type 0) (value : A) => resOk Fault A value
+
+def andThen : (A B : Type 0) -> Checked A -> (A -> Checked B) -> Checked B := fun (A B : Type 0) (r : Checked A) (next : A -> Checked B) => resultCase Fault A (Checked B) (fun (f : Fault) => resErr Fault B f) next r
+
+def orElse : (A : Type 0) -> Checked A -> Option A -> Checked A := fun (A : Type 0) (missing : Checked A) (found : Option A) => option missing (accept A) found
+
+-- Shared patterns.
+def asUnit : (A : Type 0) -> Pattern A -> Pattern Unit := fun (A : Type 0) (p : Pattern A) => skipThen p empty
+
+def gap : Pattern Unit := asUnit (List Unit) (zeroOrMore whitespace)
+
+def spaces : Pattern Unit := asUnit (List Unit) (oneOrMore whitespace)
+
+def nestingLimit : Nat := 8
+
+-- Balanced delimiters, to a fixed depth: a pattern is a regular language, so the depth is finite.
+def nested : Text -> Text -> Pattern Unit := fun (open close : Text) => fold (fun (inner : Pattern Unit) => skipThen (skipThen (literal open) (zeroOrMore (or inner (anyCharExcept (or (literal open) (literal close)))))) (literal close)) nothing nestingLimit
+
+-- Regex subset: ^ $ . * + ? | ( ) [a-z] [^a-z] \d \w and an escaped sign. An identifier holds only word characters.
+-- A group is one open parenthesis: the closed alternatives, the sequence so far, and the atom that a repeat sign can still bind.
+def Group : Type 0 := Prod (Pattern Unit) (Prod (Pattern Unit) (Option (Pattern Unit)))
+
+def Groups : Type 0 := Prod Group (List Group)
+
+def Token : Type 0 := Groups -> Checked Groups
+
+def noAtom : Option (Pattern Unit) := none
+
+def noGroups : List Group := nil
+
+def emptyGroup : Group := pair nothing (pair empty noAtom)
+
+def seqOf : Group -> Pattern Unit := fun (f : Group) => option (first (second f)) (fun (atom : Pattern Unit) => skipThen (first (second f)) atom) (second (second f))
+
+def groupLanguage : Group -> Pattern Unit := fun (f : Group) => or (first f) (seqOf f)
+
+def pushAtom : Pattern Unit -> Group -> Group := fun (atom : Pattern Unit) (f : Group) => pair (first f) (pair (seqOf f) (some atom))
+
+def outerGroups : List Group -> List Group := fun (fs : List Group) => second (fold (fun (f : Group) (acc : Prod (List Group) (List Group)) => pair (cons f (first acc)) (first acc)) (pair noGroups noGroups) fs)
+
+def atomToken : Pattern Unit -> Token := fun (atom : Pattern Unit) (s : Groups) => accept Groups (pair (pushAtom atom (first s)) (second s))
+
+def repeatToken : (Pattern Unit -> Pattern Unit) -> Token := fun (rep : Pattern Unit -> Pattern Unit) (s : Groups) => option (refuse Groups "a repeat sign has nothing to repeat") (fun (atom : Pattern Unit) => accept Groups (pair (pair (first (first s)) (pair (first (second (first s))) (some (rep atom)))) (second s))) (second (second (first s)))
+
+def barToken : Token := fun (s : Groups) => accept Groups (pair (pair (groupLanguage (first s)) (pair empty noAtom)) (second s))
+
+def openToken : Token := fun (s : Groups) => accept Groups (pair emptyGroup (cons (first s) (second s)))
+
+def closeToken : Token := fun (s : Groups) => option (refuse Groups "a ) has no (") (fun (parent : Group) => accept Groups (pair (pushAtom (groupLanguage (first s)) parent) (outerGroups (second s)))) (listGet (second s) 0)
+
+def badToken : Text -> Token := fun (sign : Text) (_ : Groups) => refuse Groups "{sign} is not in the supported subset"
+
+def tokenOf : Text -> Token -> Pattern Token := fun (sign : Text) (t : Token) => patMap (fun (_ : Unit) => t) (literal sign)
+
+def metaSigns : Text := "\\^$.|?*+()[]\{}"
+
+def alphabet : Text := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+
+def charsBetween : Prod Text Text -> Text := fun (ends : Prod Text Text) => textJoin "" (filter (fun (c : Text) => boolNot (boolOr (textLt c (first ends)) (textLt (second ends) c))) (textSplit "" alphabet))
+
+def classPart : Pattern Text := or (patMap charsBetween (then (thenSkip (matched wordChar) (literal "-")) (matched wordChar))) (matched wordChar)
+
+def classToken : Bool -> List Text -> Token := fun (negated : Bool) (parts : List Text) => option (atomToken (boolIf negated (anyCharExcept (oneOf (textJoin "" parts))) (oneOf (textJoin "" parts)))) (fun (_ : Text) => badToken "a reversed range") (listGet (filter (textEq "") parts) 0)
+
+def classLexer : Pattern Token := or (patMap (classToken true) (skipThen (literal "[^") (thenSkip (oneOrMore classPart) (literal "]")))) (patMap (classToken false) (skipThen (literal "[") (thenSkip (oneOrMore classPart) (literal "]"))))
+
+def escapeLexer : Pattern Token := or (tokenOf "\\d" (atomToken digit)) (or (tokenOf "\\w" (atomToken wordChar)) (skipThen (literal "\\") (patMap (fun (sign : Text) => atomToken (literal sign)) (matched (oneOf metaSigns)))))
+
+def repeatLexer : Pattern Token := or (tokenOf "*" (repeatToken (fun (p : Pattern Unit) => asUnit (List Unit) (zeroOrMore p)))) (or (tokenOf "+" (repeatToken (fun (p : Pattern Unit) => asUnit (List Unit) (oneOrMore p)))) (tokenOf "?" (repeatToken (fun (p : Pattern Unit) => asUnit (Option Unit) (optional p)))))
+
+def signLexer : Pattern Token := or (tokenOf "^" (atomToken textStart)) (or (tokenOf "$" (atomToken textEnd)) (or (tokenOf "." (atomToken anyChar)) (or (tokenOf "|" barToken) (or (tokenOf "(" openToken) (tokenOf ")" closeToken)))))
+
+def plainLexer : Pattern Token := patMap (fun (c : Text) => atomToken (literal c)) (matched (anyCharExcept (oneOf metaSigns)))
+
+def lexer : Pattern Token := or classLexer (or escapeLexer (or repeatLexer (or signLexer (or plainLexer (patMap badToken (matched anyChar))))))
+
+def runTokens : List (Found Token) -> Checked Groups -> Checked Groups := fun (tokens : List (Found Token)) => fold (fun (t : Found Token) (next : Checked Groups -> Checked Groups) (s : Checked Groups) => next (andThen Groups Groups s (foundValue t))) (fun (s : Checked Groups) => s) tokens
+
+def closeRegex : Groups -> Checked (Pattern Unit) := fun (s : Groups) => option (accept (Pattern Unit) (groupLanguage (first s))) (fun (_ : Group) => refuse (Pattern Unit) "a ( has no )") (listGet (second s) 0)
+
+def regexOf : Text -> Checked (Pattern Unit) := fun (regex : Text) => resultCase Fault (Pattern Unit) (Checked (Pattern Unit)) (fun (f : Fault) => refuse (Pattern Unit) "regex {regex}: {second f}") (accept (Pattern Unit)) (andThen Groups (Pattern Unit) (runTokens (patFindAll lexer regex) (accept Groups (pair emptyGroup noGroups))) closeRegex)
+
+-- Rust source. Comments become a space, and strings and characters become empty, so that no text inside them is read as an item.
+def rawString : Text -> Pattern Unit := fun (hashes : Text) => skipThen (skipThen (literal "r{hashes}\"") (zeroOrMoreFewest anyChar)) (literal "\"{hashes}")
+
+def rawStrings : Pattern Unit := or (rawString "") (or (rawString "#") (or (rawString "##") (rawString "###")))
+
+def escaped : Pattern Unit := skipThen (literal "\\") anyChar
+
+def plainString : Pattern Unit := skipThen (skipThen (literal "\"") (zeroOrMore (or escaped (anyCharExcept (oneOf "\"\\"))))) (literal "\"")
+
+def charLiteral : Pattern Unit := skipThen (skipThen (literal "'") (or (skipThen escaped (asUnit (List Unit) (zeroOrMore (anyCharExcept (oneOf "'\n"))))) (anyCharExcept (oneOf "'\\\n")))) (literal "'")
+
+def comment : Pattern Unit := or (skipThen (literal "//") (asUnit (List Unit) (zeroOrMore notNewline))) (nested "/*" "*/")
+
+def opaque : Pattern Text := or (patMap (fun (_ : Unit) => " ") comment) (patMap (fun (_ : Unit) => "\"\"") (or rawStrings (or plainString charLiteral)))
+
+def scrub : Text -> Text := fun (source : Text) => patReplaceAll opaque (fun (t : Text) => t) source
+
+-- Integer literals.
+def digitValue : Text -> Int := fun (c : Text) => option 0 natToInt (textFind (textLower c) "0123456789abcdef")
+
+def valueIn : Int -> Text -> Int := fun (radix : Int) (digits : Text) => first (fold (fun (c : Text) (acc : Prod Int Int) => pair (intAdd (first acc) (intMul (digitValue c) (second acc))) (intMul (second acc) radix)) (pair 0 1) (textSplit "" (textReplace "_" "" digits)))
+
+def digitsIn : Text -> Pattern Text := fun (digits : Text) => matched (then (zeroOrMore (literal "_")) (then (oneOf digits) (zeroOrMore (oneOf "{digits}_"))))
+
+def suffixes : List Text := cons "u8" (cons "u16" (cons "u32" (cons "u64" (cons "u128" (cons "usize" (cons "i8" (cons "i16" (cons "i32" (cons "i64" (cons "i128" (cons "isize" nil)))))))))))
+
+def suffix : Pattern Unit := fold (fun (s : Text) (rest : Pattern Unit) => or (literal s) rest) nothing suffixes
+
+def magnitude : Pattern Int := or (patMap (valueIn 16) (skipThen (literal "0x") (digitsIn "0123456789abcdefABCDEF"))) (or (patMap (valueIn 8) (skipThen (literal "0o") (digitsIn "01234567"))) (or (patMap (valueIn 2) (skipThen (literal "0b") (digitsIn "01"))) (patMap (valueIn 10) (skipThen (ahead digit) (digitsIn "0123456789")))))
+
+def intLiteral : Pattern Int := thenSkip (skipThen gap magnitude) (skipThen (optional suffix) gap)
+
+-- Items. A head is the identifier and the pattern that the rest of the item must match.
+def Head : Type 0 := Prod Text (Pattern Int)
+
+def Item : Type 0 := Prod Text Int
+
+def upTo : Text -> Pattern Unit := fun (stops : Text) => asUnit (List Unit) (zeroOrMore (or (nested "[" "]") (anyCharExcept (oneOf stops))))
+
+-- A block before > or , is a const generic argument and not a body.
+def fnRest : Pattern Int := skipThen (skipThen (upTo "\{;[") (literal "\{")) (thenSkip intLiteral (skipThen (literal "}") (notAhead (skipThen gap (oneOf ">,")))))
+
+def constRest : Pattern Int := skipThen (skipThen (upTo "=\{;[") (literal "=")) (thenSkip intLiteral (literal ";"))
+
+def identifier : Pattern Text := matched (then (or letter (literal "_")) (zeroOrMore wordChar))
+
+def keyword : Text -> Pattern Unit := fun (word : Text) => skipThen (literal word) spaces
+
+def fnHead : Pattern Head := patMap (fun (name : Text) => pair name fnRest) (skipThen (optional (keyword "const")) (skipThen (keyword "fn") identifier))
+
+def constHead : Pattern Head := patMap (fun (name : Text) => pair name constRest) (skipThen (keyword "const") (thenSkip identifier (ahead (skipThen gap (literal ":")))))
+
+def itemHead : Pattern Head := skipThen wordBoundary (skipThen (keyword "pub") (or fnHead constHead))
+
+-- Names: max_batch_gas and MAX_BATCH_GAS both give maxBatchGas.
+def lowerShout : Text -> Text := fun (word : Text) => boolIf (textEq (textUpper word) word) (textLower word) word
+
+def withInitial : (Text -> Text) -> Text -> Text := fun (change : Text -> Text) (word : Text) => textConcat (change (textSlice word 0 1)) (textSlice word 1 (textLen word))
+
+def camelWords : List Text -> Text := fun (words : List Text) => withInitial textLower (textJoin "" (map (withInitial textUpper) words))
+
+def defName : Text -> Text := fun (rustName : Text) => camelWords (map lowerShout (filter (fun (w : Text) => boolNot (textEq w "")) (textSplit "_" rustName)))
+
+def itemOf : Text -> Found Head -> Checked Item := fun (source : Text) (h : Found Head) => option (refuse Item "item {first (foundValue h)}: the body is not a single integer literal") (fun (value : Found Int) => accept Item (pair (defName (first (foundValue h))) (foundValue value))) (patMatchPrefix (second (foundValue h)) (textSlice source (foundEnd h) (textLen source)))
+
+def allItems : List (Checked Item) -> Checked (List Item) := fun (rs : List (Checked Item)) => fold (fun (r : Checked Item) (rest : Checked (List Item)) => andThen Item (List Item) r (fun (item : Item) => andThen (List Item) (List Item) rest (fun (items : List Item) => accept (List Item) (cons item items)))) (accept (List Item) nil) rs
+
+def headsOf : Pattern Unit -> Text -> List (Found Head) := fun (wanted : Pattern Unit) (source : Text) => filter (fun (h : Found Head) => patContains wanted (first (foundValue h))) (patFindAll itemHead source)
+
+def itemsOf : Pattern Unit -> Text -> Checked (List Item) := fun (wanted : Pattern Unit) (source : Text) => allItems (map (itemOf source) (headsOf wanted source))
+
+-- Fragment.
+def reserved : List Text := cons "sourceLimits" (cons "treebindCount" (cons "treebindBegin" (cons "treebindEnd" nil)))
+
+def itemName : Item -> Text := fun (item : Item) => first item
+
+def itemValue : Item -> Text := fun (item : Item) => intToText (second item)
+
+def repeats : List Text -> Text -> Bool := fun (names : List Text) (name : Text) => intLt 1 (natToInt (listLen (filter (textEq name) names)))
+
+def firstRepeat : List Text -> Option Text := fun (names : List Text) => listGet (filter (repeats (listAppend reserved names)) names) 0
+
+def listTerm : List Text -> Text := fun (values : List Text) => fold (fun (v rest : Text) => boolIf (textEq rest "nil") "cons {v} nil" "cons {v} ({rest})") "nil" values
+
+def renderItems : List Item -> Text := fun (items : List Item) => textJoin "" (listAppend (map (fun (item : Item) => "def {itemName item} : Nat := {itemValue item}\n") items) (cons "def sourceLimits : List Nat := {listTerm (map itemValue items)}\n" (cons "def treebindCount : Nat := {intToText (natToInt (listLen items))}\n" nil)))
+
+def renderUnique : List Item -> Checked Text := fun (items : List Item) => option (accept Text (renderItems items)) (fun (name : Text) => refuse Text "def name {name}: two items or a treebind def have this name") (firstRepeat (map itemName items))
+
+def renderSome : Text -> List Item -> Checked Text := fun (regex : Text) (items : List Item) => option (refuse Text "regex {regex}: no pub fn, pub const fn or pub const matches") (fun (_ : Item) => renderUnique items) (listGet items 0)
+
+def fragmentOf : Text -> Text -> Checked Text := fun (regex source : Text) => andThen (Pattern Unit) Text (regexOf regex) (fun (wanted : Pattern Unit) => andThen (List Item) Text (itemsOf wanted (scrub source)) (renderSome regex))
+
+-- Splice.
+def beginMarker : Text := "def treebindBegin : Nat := 0"
+
+def endMarker : Text := "def treebindEnd : Nat := 0"
+
+def markerLine : Text -> Pattern Unit := fun (marker : Text) => skipThen lineStart (thenSkip (literal marker) lineEnd)
+
+def markerAt : Text -> Text -> Checked (Found Unit) := fun (model marker : Text) => boolIf (intEq (natToInt (patCount (markerLine marker) model)) 1) (orElse (Found Unit) (refuse (Found Unit) "marker missing: {marker}") (patFind (markerLine marker) model)) (refuse (Found Unit) "marker must occur one time, found {intToText (natToInt (patCount (markerLine marker) model))}: {marker}")
+
+def spliceAt : Text -> Text -> Found Unit -> Found Unit -> Checked Text := fun (fragment model : Text) (open close : Found Unit) => boolIf (intLt (natToInt (foundEnd open)) (natToInt (foundStart close))) (accept Text "{textSlice model 0 (foundEnd open)}\n{fragment}{textSlice model (foundStart close) (textLen model)}") (refuse Text "marker order: {endMarker} is before {beginMarker}")
+
+def spliceText : Text -> Text -> Checked Text := fun (fragment model : Text) => andThen (Found Unit) Text (markerAt model beginMarker) (fun (open : Found Unit) => andThen (Found Unit) Text (markerAt model endMarker) (spliceAt fragment model open))
+
+-- Command line.
+def Mode : Type 0 := Sum Text Text
+
+def Job : Type 0 := Prod (Prod Text Text) Mode
+
+def argText : List Bytes -> Nat -> Checked Text := fun (args : List Bytes) (i : Nat) => orElse Text (usage Text) (bind (listGet args i) (fun (b : Bytes) => bytesToText b))
+
+def emitMode : Text -> Checked Mode := fun (out : Text) => boolIf (textStartsWith "--" out) (usage Mode) (accept Mode (inl out))
+
+def spliceMode : Text -> Text -> Checked Mode := fun (flag model : Text) => boolIf (textEq flag "--splice") (accept Mode (inr model)) (usage Mode)
+
+def modeOf : List Bytes -> Text -> Checked Mode := fun (args : List Bytes) (third : Text) => boolIf (intEq (natToInt (listLen args)) 3) (emitMode third) (boolIf (intEq (natToInt (listLen args)) 4) (andThen Text Mode (argText args 3) (spliceMode third)) (usage Mode))
+
+def jobOf : List Bytes -> Checked Job := fun (args : List Bytes) => andThen Text Job (argText args 0) (fun (src : Text) => andThen Text Job (argText args 1) (fun (regex : Text) => andThen Text Job (argText args 2) (fun (third : Text) => andThen Mode Job (modeOf args third) (fun (mode : Mode) => accept Job (pair (pair src regex) mode)))))
+
+-- Files.
+def readCap : Nat := 4194304
+
+def pathOf : Text -> Checked FsPath := fun (path : Text) => orElse FsPath (refuse FsPath "bad path {path}") (fsPath (textToBytes path))
+
+def readText : Text -> Script (Checked Text) := fun (path : Text) => resultCase Fault FsPath (Script (Checked Text)) (fun (f : Fault) => scriptPure (Checked Text) (resErr Fault Text f)) (fun (fp : FsPath) => scriptBind (Capped FsErr Bytes) (Checked Text) (fsRead fp readCap) (fun (c : Capped FsErr Bytes) => scriptPure (Checked Text) (fold (fun (raw : Bytes) => orElse Text (refuse Text "{path} is not UTF-8") (bytesToText raw)) (refuse Text "{path} is larger than 4 MiB") (fun (_ : FsErr) => refuse Text "cannot read {path}") c))) (pathOf path)
+
+def writeText : Text -> Text -> Script (Checked Unit) := fun (path text : Text) => resultCase Fault FsPath (Script (Checked Unit)) (fun (f : Fault) => scriptPure (Checked Unit) (resErr Fault Unit f)) (fun (fp : FsPath) => scriptBind (Result FsErr Unit) (Checked Unit) (fsReplace fp (textToBytes text)) (fun (r : Result FsErr Unit) => scriptPure (Checked Unit) (resultCase FsErr Unit (Checked Unit) (fun (_ : FsErr) => refuse Unit "cannot write {path}") (accept Unit) r))) (pathOf path)
+
+-- Run one job. The exit code is a value, so a caller can test it.
+def fail : Fault -> Script ExitCode := fun (f : Fault) => scriptBind (Result StdioErr Unit) ExitCode (writeStderr (textToBytes "treebind: {second f}\n")) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (first f))
+
+def orFail : (A : Type 0) -> (A -> Script ExitCode) -> Checked A -> Script ExitCode := fun (A : Type 0) (next : A -> Script ExitCode) (r : Checked A) => resultCase Fault A (Script ExitCode) fail next r
+
+def save : Text -> Text -> Script ExitCode := fun (path text : Text) => scriptBind (Checked Unit) ExitCode (writeText path text) (orFail Unit (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 0)))
+
+def spliceFile : Text -> Text -> Script ExitCode := fun (model fragment : Text) => scriptBind (Checked Text) ExitCode (readText model) (fun (r : Checked Text) => orFail Text (save model) (andThen Text Text r (spliceText fragment)))
+
+def runJob : Job -> Script ExitCode := fun (job : Job) => scriptBind (Checked Text) ExitCode (readText (first (first job))) (fun (r : Checked Text) => orFail Text (fun (fragment : Text) => either (fun (out : Text) => save out fragment) (fun (model : Text) => spliceFile model fragment) (second job)) (andThen Text Text r (fragmentOf (second (first job)))))
+
+def runArgs : List Bytes -> Script ExitCode := fun (args : List Bytes) => orFail Job runJob (jobOf args)
+
+def main : Entry := entryOf 8388608 0 (scriptBind (List Bytes) ExitCode argv runArgs) onInt

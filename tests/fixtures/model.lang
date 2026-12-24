@@ -1,0 +1,7 @@
+def minTxGas : Nat := 21000
+def treebindBegin : Nat := 0
+def treebindEnd : Nat := 0
+def batchLimit : Nat := maxBatchSize
+def gasLimit : Nat := maxBatchGas
+def modeledLimits : List Nat := cons maxBatchGas (cons maxBatchSize nil)
+law def fixtureBinding : Path (List Nat) modeledLimits sourceLimits := refl

@@ -1,0 +1,52 @@
+def divOr : Nat -> Nat -> Nat -> Nat := fun s0v0 s0v1 s0v2 => option s0v2 (fun (s0v3 : NonZero Nat) => natDiv s0v0 s0v3) (nonZero s0v1)
+def addSat : Nat -> Nat -> Nat := fun s0v0 s0v1 => option 18446744073709551615 (fun (s0v2 : AddFits s0v0 s0v1) => natAdd s0v0 s0v1 s0v2) (addFits s0v0 s0v1)
+def flagAnd : Flag -> Flag -> Flag := fun s0v0 s0v1 => flagIf s0v0 s0v1 flagNo
+def natMinOf : Nat -> Nat -> Nat := fun s0v0 s0v1 => flagIf (natLe s0v0 s0v1) s0v0 s0v1
+def sigBytes : Nat -> Nat := fun s0v0 => flagIf (natEq s0v0 0) 65 (flagIf (natEq s0v0 1) 2420 (flagIf (natEq s0v0 2) 3309 666))
+def keyBytes : Nat -> Nat := fun s0v0 => flagIf (natEq s0v0 0) 0 (flagIf (natEq s0v0 1) 1312 (flagIf (natEq s0v0 2) 1952 896))
+def authBytes : Nat -> Flag -> Nat := fun s0v0 s0v1 => flagIf s0v1 (addSat (sigBytes s0v0) (keyBytes s0v0)) (sigBytes s0v0)
+def treebindBegin : Nat := 0
+def maxBatchGas : Nat := 30000000
+def maxBatchSize : Nat := 1000000
+def sourceLimits : List Nat := cons 30000000 (cons 1000000 nil)
+def treebindCount : Nat := 2
+def treebindEnd : Nat := 0
+def batchLimit : Nat := maxBatchSize
+def gasLimit : Nat := maxBatchGas
+def modeledLimits : List Nat := cons maxBatchGas (cons maxBatchSize nil)
+law def fixtureBinding : Path (List Nat) modeledLimits sourceLimits := refl
+def minTxGas : Nat := 21000
+def perTxBytes : Nat -> Flag -> Nat -> Nat := fun s0v0 s0v1 s0v2 => addSat s0v2 (authBytes s0v0 s0v1)
+def bytesCeiling : Nat -> Flag -> Nat -> Nat := fun s0v0 s0v1 s0v2 => divOr batchLimit (perTxBytes s0v0 s0v1 s0v2) 0
+def gasCeiling : Nat -> Nat := fun s0v0 => divOr gasLimit s0v0 0
+def txCeiling : Nat -> Flag -> Nat -> Nat -> Nat := fun s0v0 s0v1 s0v2 s0v3 => natMinOf (bytesCeiling s0v0 s0v1 s0v2) (gasCeiling s0v3)
+law def authTable : Path (List Nat) (cons (authBytes 0 flagYes) (cons (authBytes 0 flagNo) (cons (authBytes 1 flagYes) (cons (authBytes 1 flagNo) (cons (authBytes 2 flagYes) (cons (authBytes 2 flagNo) (cons (authBytes 3 flagYes) (cons (authBytes 3 flagNo) nil)))))))) (cons 65 (cons 65 (cons 3732 (cons 2420 (cons 5261 (cons 3309 (cons 1562 (cons 666 nil)))))))) := refl
+law def recoveryInvariance : Path Nat (authBytes 0 flagYes) (authBytes 0 flagNo) := refl
+law def bytesCeilingTableBody0 : Path (List Nat) (cons (bytesCeiling 0 flagYes 0) (cons (bytesCeiling 0 flagNo 0) (cons (bytesCeiling 1 flagYes 0) (cons (bytesCeiling 1 flagNo 0) (cons (bytesCeiling 2 flagYes 0) (cons (bytesCeiling 2 flagNo 0) (cons (bytesCeiling 3 flagYes 0) (cons (bytesCeiling 3 flagNo 0) nil)))))))) (cons 15384 (cons 15384 (cons 267 (cons 413 (cons 190 (cons 302 (cons 640 (cons 1501 nil)))))))) := refl
+law def bytesCeilingTableBody200 : Path (List Nat) (cons (bytesCeiling 0 flagYes 200) (cons (bytesCeiling 0 flagNo 200) (cons (bytesCeiling 1 flagYes 200) (cons (bytesCeiling 1 flagNo 200) (cons (bytesCeiling 2 flagYes 200) (cons (bytesCeiling 2 flagNo 200) (cons (bytesCeiling 3 flagYes 200) (cons (bytesCeiling 3 flagNo 200) nil)))))))) (cons 3773 (cons 3773 (cons 254 (cons 381 (cons 183 (cons 284 (cons 567 (cons 1154 nil)))))))) := refl
+law def fullBodyLeavesNoRoom : Path Nat (bytesCeiling 0 flagNo 1000000) 0 := refl
+law def bodyPlusSignatureFillsOnce : Path Nat (bytesCeiling 0 flagNo 999935) 1 := refl
+law def gasFloorLaw : Path Nat (gasCeiling minTxGas) 1428 := refl
+law def secpGasBoundTable : Path (List Nat) (cons (txCeiling 0 flagNo 0 minTxGas) (cons (txCeiling 0 flagNo 200 minTxGas) (cons (txCeiling 0 flagNo 50 minTxGas) nil))) (cons 1428 (cons 1428 (cons 1428 nil))) := refl
+law def falconRepeatGasBound : Path Nat (txCeiling 3 flagNo 0 minTxGas) 1428 := refl
+law def mlDsa44FirstAtMinGas : Path Nat (txCeiling 1 flagYes 0 minTxGas) 267 := refl
+law def mlDsa44FirstAt112kGas : Path Nat (txCeiling 1 flagYes 0 112000) 267 := refl
+law def mlDsa65Ceilings : Path (List Nat) (cons (txCeiling 2 flagYes 0 minTxGas) (cons (txCeiling 2 flagNo 0 minTxGas) nil)) (cons 190 (cons 302 nil)) := refl
+law def secpCrossover : Path (List Nat) (cons (txCeiling 0 flagNo 635 minTxGas) (cons (txCeiling 0 flagNo 636 minTxGas) nil)) (cons 1428 (cons 1426 nil)) := refl
+law def fiveTimesFewer : Path Nat (divOr (txCeiling 0 flagNo 50 minTxGas) (txCeiling 1 flagYes 0 minTxGas) 0) 5 := refl
+def firstWithinRepeat : Nat -> Flag := fun s0v0 => flagAnd (natLe (bytesCeiling 1 flagYes s0v0) (bytesCeiling 1 flagNo s0v0)) (flagAnd (natLe (bytesCeiling 2 flagYes s0v0) (bytesCeiling 2 flagNo s0v0)) (natLe (bytesCeiling 3 flagYes s0v0) (bytesCeiling 3 flagNo s0v0)))
+def secpDominates : Nat -> Flag := fun s0v0 => flagAnd (natLe (bytesCeiling 1 flagNo s0v0) (bytesCeiling 0 flagNo s0v0)) (flagAnd (natLe (bytesCeiling 2 flagNo s0v0) (bytesCeiling 0 flagNo s0v0)) (natLe (bytesCeiling 3 flagNo s0v0) (bytesCeiling 0 flagNo s0v0)))
+def bodyMonotone : Nat -> Flag := fun s0v0 => flagAnd (natLe (bytesCeiling 1 flagYes (addSat s0v0 1)) (bytesCeiling 1 flagYes s0v0)) (natLe (bytesCeiling 0 flagNo (addSat s0v0 1)) (bytesCeiling 0 flagNo s0v0))
+def boundedByBoth : Nat -> Flag := fun s0v0 => flagAnd (natLe (txCeiling 0 flagNo s0v0 minTxGas) (bytesCeiling 0 flagNo s0v0)) (flagAnd (natLe (txCeiling 0 flagNo s0v0 minTxGas) (gasCeiling minTxGas)) (flagAnd (natLe (txCeiling 2 flagYes s0v0 minTxGas) (bytesCeiling 2 flagYes s0v0)) (natLe (txCeiling 2 flagYes s0v0 minTxGas) (gasCeiling minTxGas))))
+def gasBoundBelowCrossover : Nat -> Flag := fun s0v0 => natEq (txCeiling 0 flagNo s0v0 minTxGas) 1428
+def advanceIf : (Nat -> Flag) -> Nat -> Nat := fun s0v0 s0v1 => flagIf (s0v0 s0v1) (addSat s0v1 1) s0v1
+def firstWithinRepeatFails : Nat := fold (advanceIf firstWithinRepeat) 0 1024
+law def firstWithinRepeatLaw : Path Nat firstWithinRepeatFails 1024 := refl
+def secpDominatesFails : Nat := fold (advanceIf secpDominates) 0 1024
+law def secpDominatesLaw : Path Nat secpDominatesFails 1024 := refl
+def bodyMonotoneFails : Nat := fold (advanceIf bodyMonotone) 0 1024
+law def bodyMonotoneLaw : Path Nat bodyMonotoneFails 1024 := refl
+def boundedByBothFails : Nat := fold (advanceIf boundedByBoth) 0 1024
+law def boundedByBothLaw : Path Nat boundedByBothFails 1024 := refl
+def gasBoundBelowCrossoverFails : Nat := fold (advanceIf gasBoundBelowCrossover) 0 636
+law def gasBoundBelowCrossoverLaw : Path Nat gasBoundBelowCrossoverFails 636 := refl
